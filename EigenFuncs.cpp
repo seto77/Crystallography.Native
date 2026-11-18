@@ -32,6 +32,7 @@
 #include <../contrib/Eigen/MatrixFunctions> // 261106Ch: pinned current Eigen snapshot.
 
 #include "EigenFuncs.h"
+#include "NumericBits.h" // 261118Cl 追加 (codex2 第 6 回): 判定は fast-math と LTO を切った別の翻訳単位で
 #include "BlochWaveIntegral.h" // 261106Ch: 弱吸収・近縮退の厚さ積分
 
 using namespace Eigen;
@@ -72,46 +73,30 @@ static bool TryBuildEbsdModalPhases(int count, const dcomplex* values, double th
 // volatile の整数の読み出しは中身を仮定できないので畳まれない。名前は DressedTail.cpp の無名名前空間と重ならないようにする
 namespace
 {
-	constexpr uint64_t EfExpMask = UINT64_C(0x7ff0000000000000), EfMantMask = UINT64_C(0x000fffffffffffff), EfAbsMask = UINT64_C(0x7fffffffffffffff);
-	inline const volatile uint64_t* EfBits(const void* p) { return reinterpret_cast<const volatile uint64_t*>(p); }
+	// constexpr uint64_t EfExpMask = ..., EfMantMask = ..., EfAbsMask = ...; inline const volatile uint64_t* EfBits(const void* p) {...} // 261118Cl 変更前 (判定は NumericBits.cpp へ)
 	// n 個の double がすべて有限か (null は有限とみなす)
-	inline bool EfAllFinite(const double* p, size_t n)
-	{
-		if (!p) return true;
-		std::atomic_signal_fence(std::memory_order_seq_cst); // 前の書き込みとの順序を保つ (コンパイラの並べ替えの防止)
-		const auto q = EfBits(p);
-		for (size_t i = 0; i < n; ++i) if ((q[i] & EfExpMask) == EfExpMask) return false;
-		return true;
-	}
+	// 261118Cl 変更 (codex2 第 6 回): volatile の uint64_t で double を読む形は C++ の規格では保証されない (型の別名参照・atomic_signal_fence の効く範囲)。
+	//   判定は NumericBits.cpp (Precise・LTO なし・memcpy) へ移した。変更前:
+	//   if (!p) return true; std::atomic_signal_fence(std::memory_order_seq_cst); const auto q = EfBits(p);
+	//   for (size_t i = 0; i < n; ++i) if ((q[i] & EfExpMask) == EfExpMask) return false; return true;
+	inline bool EfAllFinite(const double* p, size_t n) { return NbAllFinite(p, n); }
 	// Eigen の密な複素行列・ベクトル (連続の領域) がすべて有限か
 	template <class Derived> inline bool EfAllFiniteM(const PlainObjectBase<Derived>& m) { return EfAllFinite(reinterpret_cast<const double*>(m.data()), (size_t)m.size() * 2); }
 	inline void EfFillNaN(double* p, size_t n) { if (!p) return; const double q = bit_cast<double>(UINT64_C(0x7ff8000000000000)); for (size_t i = 0; i < n; ++i) p[i] = q; }
 	inline void EfDiag(double* diag, int diagLength, int index, double value) { if (diag && index >= 0 && index < diagLength) diag[index] = value; }
 	// 旧の EBSD の export の丸め max(0.0, sum) の意味を、メモリの上のビットで当てる。11-13 版の DLL (3 版とも) の実測: NaN・負・−0・−∞ は +0、正・+∞ はそのまま
 	// (/fp:fast の下では max の NaN の扱いが機械語の順序で決まるので、共通の本体へ移した後も同じ意味になるよう明示する)
-	inline void EfLegacyClampInPlace(double* p, int n)
-	{
-		std::atomic_signal_fence(std::memory_order_seq_cst);
-		auto q = reinterpret_cast<volatile uint64_t*>(p);
-		for (int i = 0; i < n; ++i)
-		{
-			const uint64_t u = q[i];
-			const bool nan = (u & EfExpMask) == EfExpMask && (u & EfMantMask) != 0;
-			if (nan || (u >> 63) != 0) q[i] = 0; // +0.0
-		}
-		std::atomic_signal_fence(std::memory_order_seq_cst);
-	}
+	// 261118Cl 変更 (codex2 第 6 回): NumericBits.cpp の NbLegacyClamp へ移した (変更前は volatile の uint64_t で読み書きしていた)
+	inline void EfLegacyClampInPlace(double* p, int n) { NbLegacyClamp(p, n); }
 	// U の対角 (LU のピボット) が厳密に 0 (±0) か非有限なら false。比 min|u_ii|/max|u_ii| を返す (判定には使わず記録だけ)
 	inline bool EfPivotsOk(const PartialPivLU<Mat>& lu, double& ratio)
 	{
 		const auto& d = lu.matrixLU();
-		std::atomic_signal_fence(std::memory_order_seq_cst);
 		double mn = INFINITY, mx = 0;
 		for (Index i = 0; i < d.rows(); ++i)
 		{
-			const auto q = EfBits(&d(i, i)); // 複素数 = 実部と虚部の double の組
-			const uint64_t re = q[0], im = q[1];
-			if ((re & EfExpMask) == EfExpMask || (im & EfExpMask) == EfExpMask || ((re | im) & EfAbsMask) == 0) { ratio = 0; return false; }
+			// 261118Cl 変更 (codex2 第 6 回): 判定は NumericBits.cpp の NbPivotUsable (変更前は volatile の uint64_t で実部・虚部を読んでいた)
+			if (!NbPivotUsable(reinterpret_cast<const double*>(&d(i, i)))) { ratio = 0; return false; } // 複素数 = 実部と虚部の double の組 (std::complex の配置の保証)
 			const double a = abs(d(i, i)); mn = a < mn ? a : mn; mx = a > mx ? a : mx;
 		}
 		ratio = d.rows() == 0 ? 1.0 : (mx > 0 ? mn / mx : 0.0);

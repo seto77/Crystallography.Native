@@ -315,6 +315,7 @@
     <ClInclude Include="HRTEM.h" />
     <ClInclude Include="PseudoVoigt.h" />
     <ClInclude Include="resource.h" />
+    <ClInclude Include="NumericBits.h" /><!-- 261118Cl 追加 -->
     <ClInclude Include="stdafx.h" />
     <ClInclude Include="targetver.h" />
   </ItemGroup>
@@ -322,6 +323,11 @@
     <ClCompile Include="dllmain.cpp" />
     <ClCompile Include="DressedTail.cpp" /><!-- 261110Cl 追加 -->
     <ClCompile Include="EigenFuncs.cpp" />
+    <!-- 261118Cl 追加 (codex2 第 6 回): 有限性・ピボットの判定と旧の丸め。本体の /fp:fast と LTO の下では判定が畳まれるので、このファイルだけ Precise・LTO なし (NumericBits.h) -->
+    <ClCompile Include="NumericBits.cpp">
+      <FloatingPointModel>Precise</FloatingPointModel>
+      <WholeProgramOptimization>false</WholeProgramOptimization>
+    </ClCompile>
     <ClCompile Include="HRTEM.cpp" />
     <ClCompile Include="PseudoVoigt.cpp" />
     <ClCompile Include="stdafx.cpp">
