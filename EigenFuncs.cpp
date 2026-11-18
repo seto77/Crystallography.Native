@@ -20,6 +20,7 @@
 #include <vector>
 #include <bit> // 261106Ch: /fp:fast 下でも有効な非有限値判定
 #include <cstdint> // 261106Ch
+#include <atomic> // 261118Cl: atomic_signal_fence (判定の読み出しの順序)
 #include "math.h"
 
 #include <../Eigen/Core>
@@ -63,6 +64,198 @@ static bool TryBuildEbsdModalPhases(int count, const dcomplex* values, double th
         modal[j] = exp(exponent);
     }
     return true;
+}
+
+// ===================== 261118Cl 追加 (codex2 の単位 6・7 の第 1 段: 数値の失敗を C# へ・clamp の前の生の値) =====================
+// 判定はすべて「メモリから volatile の整数として読んだビット」で行う。/fp:fast (clang-cl は -ffast-math = NaN・∞ は無いと仮定) の下では、
+// 値のビットを bit_cast で調べる式も NaN・∞ の判定と見抜かれて定数に畳まれる (2026-11-18 に実測: NaN の入力と +∞ の出力を Ok と返した)。
+// volatile の整数の読み出しは中身を仮定できないので畳まれない。名前は DressedTail.cpp の無名名前空間と重ならないようにする
+namespace
+{
+	constexpr uint64_t EfExpMask = UINT64_C(0x7ff0000000000000), EfMantMask = UINT64_C(0x000fffffffffffff), EfAbsMask = UINT64_C(0x7fffffffffffffff);
+	inline const volatile uint64_t* EfBits(const void* p) { return reinterpret_cast<const volatile uint64_t*>(p); }
+	// n 個の double がすべて有限か (null は有限とみなす)
+	inline bool EfAllFinite(const double* p, size_t n)
+	{
+		if (!p) return true;
+		std::atomic_signal_fence(std::memory_order_seq_cst); // 前の書き込みとの順序を保つ (コンパイラの並べ替えの防止)
+		const auto q = EfBits(p);
+		for (size_t i = 0; i < n; ++i) if ((q[i] & EfExpMask) == EfExpMask) return false;
+		return true;
+	}
+	// Eigen の密な複素行列・ベクトル (連続の領域) がすべて有限か
+	template <class Derived> inline bool EfAllFiniteM(const PlainObjectBase<Derived>& m) { return EfAllFinite(reinterpret_cast<const double*>(m.data()), (size_t)m.size() * 2); }
+	inline void EfFillNaN(double* p, size_t n) { if (!p) return; const double q = bit_cast<double>(UINT64_C(0x7ff8000000000000)); for (size_t i = 0; i < n; ++i) p[i] = q; }
+	inline void EfDiag(double* diag, int diagLength, int index, double value) { if (diag && index >= 0 && index < diagLength) diag[index] = value; }
+	// 旧の EBSD の export の丸め max(0.0, sum) の意味を、メモリの上のビットで当てる。11-13 版の DLL (3 版とも) の実測: NaN・負・−0・−∞ は +0、正・+∞ はそのまま
+	// (/fp:fast の下では max の NaN の扱いが機械語の順序で決まるので、共通の本体へ移した後も同じ意味になるよう明示する)
+	inline void EfLegacyClampInPlace(double* p, int n)
+	{
+		std::atomic_signal_fence(std::memory_order_seq_cst);
+		auto q = reinterpret_cast<volatile uint64_t*>(p);
+		for (int i = 0; i < n; ++i)
+		{
+			const uint64_t u = q[i];
+			const bool nan = (u & EfExpMask) == EfExpMask && (u & EfMantMask) != 0;
+			if (nan || (u >> 63) != 0) q[i] = 0; // +0.0
+		}
+		std::atomic_signal_fence(std::memory_order_seq_cst);
+	}
+	// U の対角 (LU のピボット) が厳密に 0 (±0) か非有限なら false。比 min|u_ii|/max|u_ii| を返す (判定には使わず記録だけ)
+	inline bool EfPivotsOk(const PartialPivLU<Mat>& lu, double& ratio)
+	{
+		const auto& d = lu.matrixLU();
+		std::atomic_signal_fence(std::memory_order_seq_cst);
+		double mn = INFINITY, mx = 0;
+		for (Index i = 0; i < d.rows(); ++i)
+		{
+			const auto q = EfBits(&d(i, i)); // 複素数 = 実部と虚部の double の組
+			const uint64_t re = q[0], im = q[1];
+			if ((re & EfExpMask) == EfExpMask || (im & EfExpMask) == EfExpMask || ((re | im) & EfAbsMask) == 0) { ratio = 0; return false; }
+			const double a = abs(d(i, i)); mn = a < mn ? a : mn; mx = a > mx ? a : mx;
+		}
+		ratio = d.rows() == 0 ? 1.0 : (mx > 0 ? mn / mx : 0.0);
+		return true;
+	}
+}
+
+// 261118Cl 追加 (単位 7 の第 1 段): _EBSDSolver・_EBSDSolverWithTDS の本体。旧の 2 つの本体をそのまま 1 つの template へ移し、
+// 最後の max(0.0, sum) だけを外して生の和を intensity・tdsIntensity へ書く。旧の export はこの後に EfLegacyClamp を当て、
+// 生値の export (_EBSDSolverRaw・_EBSDSolverWithTDSRaw) はそのまま返す。式の中身 (S・CUC・λ・等間隔の累積・IntegrateBlochExponential) は旧と同じ
+template <bool WithTds>
+static void EbsdSolverCore(int bLen, int nAtoms, int tLen, double eigenValues[], double eigenVectors[], double alpha[], double phaseNG[], double sigma[],
+	double muBack[], double tdsCoeff, double thicknesses[], double intensity[], double tdsIntensity[])
+{
+	if (tLen == 0) return; // 261106Ch: 空出力ポインタに算術を行わない
+	if constexpr (!WithTds) { if (nAtoms == 0) { fill(intensity, intensity + tLen, 0.0); return; } } // 261106Ch: 局所源なし (旧 _EBSDSolver と同じ)
+	auto vals = Map<Vec>((dcomplex*)eigenValues, bLen);
+	auto C = Map<Mat>((dcomplex*)eigenVectors, bLen, bLen);
+	auto a = Map<Vec>((dcomplex*)alpha, bLen);
+	auto P = Map<Mat>((dcomplex*)phaseNG, nAtoms, bLen);
+
+	// --- 弾性: S = Bᵀ diag(σ) conj(B) (S_jj' = Σ_n σ_n B_nj conj(B_nj')、260922Cl の修正の形) ---
+	Mat S; // 261106Ch: nAtoms=0 は既存ABIで局所源なしを表す
+	if (nAtoms > 0)
+	{
+		Mat B(nAtoms, bLen);
+		B.noalias() = P * C * a.asDiagonal();
+		Mat sigB(nAtoms, bLen);
+		for (int n = 0; n < nAtoms; ++n)
+			sigB.row(n).noalias() = sigma[n] * B.row(n);
+		S.resize(bLen, bLen);
+		S.noalias() = sigB.transpose() * B.conjugate();
+	}
+
+	// --- TDS: Mᵀ = tdsCoeff × α_j × [(C†UC)ᵀ]_jj' × conj(α_j') (260922Cl の修正の形) ---
+	Mat CUC;
+	if constexpr (WithTds)
+	{
+		auto U = Map<Mat>((dcomplex*)muBack, bLen, bLen);
+		CUC.resize(bLen, bLen);
+		CUC.noalias() = C.transpose() * U.transpose() * C.conjugate();
+		for (int j = 0; j < bLen; ++j)
+			for (int jp = 0; jp < bLen; ++jp)
+				CUC(j, jp) *= tdsCoeff * a[j] * conj(a[jp]);
+	}
+
+	// λ_{jj'} = 2πi(γ_j - conj(γ_j'))
+	Mat lam(bLen, bLen);
+	for (int j = 0; j < bLen; ++j)
+		for (int jp = 0; jp < bLen; ++jp)
+			lam(j, jp) = two_pi_i * (vals[j] - conj(vals[jp]));
+
+	// 等間隔判定 (260922Cl: 全点で t_k = (k+1)·t_0 を確認する)
+	bool isUniform = tLen >= 2;
+	for (int t = 1; isUniform && t < tLen; ++t)
+		isUniform = abs(thicknesses[t] - (t + 1) * thicknesses[0]) <= 1e-9 * (t + 1) * abs(thicknesses[0]);
+
+	if (isUniform && tLen > 1)
+	{
+		double dt = thicknesses[0];
+		Mat expStep(bLen, bLen);
+		for (int j = 0; j < bLen; ++j)
+		{
+			expStep(j, j) = exp(lam(j, j) * dt);
+			for (int jp = j + 1; jp < bLen; ++jp)
+			{
+				auto v = exp(lam(j, jp) * dt);
+				expStep(j, jp) = v;
+				expStep(jp, j) = conj(v);
+			}
+		}
+		Mat expAccum = expStep;
+		for (int t = 0; t < tLen; ++t)
+		{
+			double thick = thicknesses[t];
+			double sumSReal = 0, sumMReal = 0;
+			for (int j = 0; j < bLen; ++j)
+			{
+				auto l = lam(j, j);
+				dcomplex F = IntegrateBlochExponential(l, thick, expAccum(j, j)); // 261106Ch
+				if (nAtoms > 0) sumSReal += (S(j, j) * F).real(); // 261106Ch
+				if constexpr (WithTds) sumMReal += (CUC(j, j) * F).real();
+			}
+			for (int j = 0; j < bLen; ++j)
+				for (int jp = j + 1; jp < bLen; ++jp)
+				{
+					auto l = lam(j, jp);
+					dcomplex F = IntegrateBlochExponential(l, thick, expAccum(j, jp)); // 261106Ch
+					if (nAtoms > 0) sumSReal += 2.0 * (S(j, jp) * F).real(); // 261106Ch
+					if constexpr (WithTds) sumMReal += 2.0 * (CUC(j, jp) * F).real();
+				}
+			intensity[t] = sumSReal; // 261118Cl: 生の和 (旧は max(0.0, sumSReal))
+			if constexpr (WithTds) tdsIntensity[t] = sumMReal;
+			if (t < tLen - 1)
+				expAccum.array() *= expStep.array();
+		}
+	}
+	else
+	{
+		vector<dcomplex> modal(bLen); // 261106Ch: 非等間隔深さの指数を O(N) 回へ。関数内バッファのみ
+		for (int t = 0; t < tLen; ++t)
+		{
+			double thick = thicknesses[t];
+			const bool factored = TryBuildEbsdModalPhases(bLen, vals.data(), thick, modal.data()); // 261106Ch
+			double sumSReal = 0, sumMReal = 0;
+			for (int j = 0; j < bLen; ++j)
+			{
+				auto l = lam(j, j);
+				dcomplex F = IntegrateBlochExponential(l, thick, factored ? modal[j] * conj(modal[j]) : exp(l * thick)); // 261106Ch
+				if (nAtoms > 0) sumSReal += (S(j, j) * F).real(); // 261106Ch
+				if constexpr (WithTds) sumMReal += (CUC(j, j) * F).real();
+			}
+			for (int j = 0; j < bLen; ++j)
+				for (int jp = j + 1; jp < bLen; ++jp)
+				{
+					auto l = lam(j, jp);
+					dcomplex F = IntegrateBlochExponential(l, thick, factored ? modal[j] * conj(modal[jp]) : exp(l * thick)); // 261106Ch
+					if (nAtoms > 0) sumSReal += 2.0 * (S(j, jp) * F).real(); // 261106Ch
+					if constexpr (WithTds) sumMReal += 2.0 * (CUC(j, jp) * F).real();
+				}
+			intensity[t] = sumSReal; // 261118Cl: 生の和
+			if constexpr (WithTds) tdsIntensity[t] = sumMReal;
+		}
+	}
+}
+
+// 261118Cl 追加 (単位 6): 検査つきの EVD・LU の共通の段。A (dim×dim) の有限性 → EVD の info → λ・V の有限性。失敗の状態を返す (成功なら EF_OK)
+static int EfCheckedEvd(int dim, const double* mat, int flags, ComplexEigenSolver<Mat>& solver)
+{
+	if (!EfAllFinite(mat, (size_t)dim * dim * 2)) return EF_FAIL_NONFINITE_INPUT;
+	if (flags & EF_TEST_FORCE_NOCONV) solver.setMaxIterations(0); // 試験専用: 収束しない場合の対照
+	solver.compute(Map<Mat>((dcomplex*)mat, dim, dim));
+	if (solver.info() != Success) return EF_FAIL_EVD_NOCONV; // 出力に触る前に見る (NoConvergence では固有値・固有ベクトルは未初期化のまま)
+	if (!EfAllFiniteM(solver.eigenvalues()) || !EfAllFiniteM(solver.eigenvectors())) return EF_FAIL_NONFINITE_EIGEN;
+	return EF_OK;
+}
+
+// 261118Cl 追加: ‖AV − VΛ‖_F / (‖A‖_F ‖V‖_F) (検証の旗のときだけ、O(N³))
+static double EfEvdResidual(int dim, const double* mat, const ComplexEigenSolver<Mat>& solver)
+{
+	auto A = Map<Mat>((dcomplex*)mat, dim, dim);
+	const auto& V = solver.eigenvectors();
+	const double den = A.norm() * V.norm();
+	return den > 0 ? (A * V - V * solver.eigenvalues().asDiagonal()).norm() / den : 0.0;
 }
 
 extern "C" {
@@ -593,110 +786,10 @@ extern "C" {
 		double thicknesses[],
 		double intensity[])
 	{
-		if (tLen == 0) return; // 261106Ch: 空出力ポインタに算術を行わない
-		if (nAtoms == 0) { fill(intensity, intensity + tLen, 0.0); return; } // 261106Ch: 局所源なし
-		auto vals = Map<Vec>((dcomplex*)eigenValues, bLen);
-		auto C = Map<Mat>((dcomplex*)eigenVectors, bLen, bLen);
-		auto a = Map<Vec>((dcomplex*)alpha, bLen);
-		auto P = Map<Mat>((dcomplex*)phaseNG, nAtoms, bLen);
-
-		// β = P × C × diag(α)
-		Mat B(nAtoms, bLen);
-		B.noalias() = P * C * a.asDiagonal();
-
-		Mat sigB(nAtoms, bLen);
-		for (int n = 0; n < nAtoms; ++n)
-			sigB.row(n).noalias() = sigma[n] * B.row(n);
-		Mat S(bLen, bLen);
-		// S.noalias() = B.adjoint() * sigB; // 260922Cl 変更前: S(j,j') = Σ σ conj(B_nj) B_nj' は正しい S の複素共役 (= 転置) で、λ_jj' の F と組むと Tr(S·F) の代わりに Tr(S·Fᵀ) になっていた
-		// 260922Cl 修正: |Σ_j B_nj e^{2πiγ_j z}|² = Σ_jj' B_nj conj(B_nj') e^{λ_jj' z} なので S_jj' = Σ_n σ_n B_nj conj(B_nj') (managed の EBSDSolverManaged と同じ)
-		S.noalias() = sigB.transpose() * B.conjugate();
-
-		// λ_{jj'} = 2πi(γ_j - conj(γ_j'))
-		Mat lam(bLen, bLen);
-		for (int j = 0; j < bLen; ++j)
-			for (int jp = 0; jp < bLen; ++jp)
-				lam(j, jp) = two_pi_i * (vals[j] - conj(vals[jp]));
-
-		// 260420Cl S, F, lam, expAccum は全て Hermitian → sum = diag の real 和 + 上三角の 2·Re 和 で内側ループを半減
-
-		// 等間隔判定
-		// bool isUniform = (tLen >= 2) && (abs(thicknesses[1] - 2.0 * thicknesses[0]) < 1e-10); // 260922Cl 変更前: 先頭 2 点しか見ておらず、[1, 2, 4] のような入力でも累積指数 (t_k = (k+1)·t_0 を仮定) に入っていた
-		bool isUniform = tLen >= 2; // 260922Cl 修正: 全点で t_k = (k+1)·t_0 を確認する
-		for (int t = 1; isUniform && t < tLen; ++t)
-			isUniform = abs(thicknesses[t] - (t + 1) * thicknesses[0]) <= 1e-9 * (t + 1) * abs(thicknesses[0]);
-
-		if (isUniform && tLen > 1)
-		{
-			double dt = thicknesses[0];
-			Mat expStep(bLen, bLen);
-			// 260420Cl expStep も Hermitian → 上三角計算 + 下三角は conj。後段 Hadamard 累積で両側要るため完全に埋める
-			for (int j = 0; j < bLen; ++j)
-			{
-				expStep(j, j) = exp(lam(j, j) * dt);
-				for (int jp = j + 1; jp < bLen; ++jp)
-				{
-					auto v = exp(lam(j, jp) * dt);
-					expStep(j, jp) = v;
-					expStep(jp, j) = conj(v);
-				}
-			}
-
-			Mat expAccum = expStep;
-
-			for (int t = 0; t < tLen; ++t)
-			{
-				double thick = thicknesses[t];
-				double sumReal = 0;
-				for (int j = 0; j < bLen; ++j)
-				{
-					auto l = lam(j, j);
-					// dcomplex F = (abs(l) < 1e-15) ? dcomplex(thick, 0) : (expAccum(j, j) - 1.0) / l; // 261106Ch 変更前
-					dcomplex F = IntegrateBlochExponential(l, thick, expAccum(j, j)); // 261106Ch
-					sumReal += (S(j, j) * F).real();
-				}
-				for (int j = 0; j < bLen; ++j)
-					for (int jp = j + 1; jp < bLen; ++jp)
-					{
-						auto l = lam(j, jp);
-						// dcomplex F = (abs(l) < 1e-15) ? dcomplex(thick, 0) : (expAccum(j, jp) - 1.0) / l; // 261106Ch 変更前
-						dcomplex F = IntegrateBlochExponential(l, thick, expAccum(j, jp)); // 261106Ch
-						sumReal += 2.0 * (S(j, jp) * F).real();
-					}
-				intensity[t] = max(0.0, sumReal);
-
-				if (t < tLen - 1)
-					expAccum.array() *= expStep.array();
-			}
-		}
-		else
-		{
-			vector<dcomplex> modal(bLen); // 261106Ch: 非等間隔深さの指数を O(N) 回へ。関数内バッファのみ
-			for (int t = 0; t < tLen; ++t)
-			{
-				double thick = thicknesses[t];
-				const bool factored = TryBuildEbsdModalPhases(bLen, vals.data(), thick, modal.data()); // 261106Ch
-				double sumReal = 0;
-				for (int j = 0; j < bLen; ++j)
-				{
-					auto l = lam(j, j);
-					// dcomplex F = (abs(l) < 1e-15) ? dcomplex(thick, 0) : (exp(l * thick) - 1.0) / l; // 261106Ch 変更前
-					// dcomplex F = IntegrateBlochExponential(l, thick, exp(l * thick)); // 261106Ch 変更前
-					dcomplex F = IntegrateBlochExponential(l, thick, factored ? modal[j] * conj(modal[j]) : exp(l * thick)); // 261106Ch
-					sumReal += (S(j, j) * F).real();
-				}
-				for (int j = 0; j < bLen; ++j)
-					for (int jp = j + 1; jp < bLen; ++jp)
-					{
-						auto l = lam(j, jp);
-						// dcomplex F = (abs(l) < 1e-15) ? dcomplex(thick, 0) : (exp(l * thick) - 1.0) / l; // 261106Ch 変更前
-					// dcomplex F = IntegrateBlochExponential(l, thick, exp(l * thick)); // 261106Ch 変更前
-					dcomplex F = IntegrateBlochExponential(l, thick, factored ? modal[j] * conj(modal[jp]) : exp(l * thick)); // 261106Ch
-						sumReal += 2.0 * (S(j, jp) * F).real();
-					}
-				intensity[t] = max(0.0, sumReal);
-			}
-		}
+		// 261118Cl 変更 (単位 7 の第 1 段): 本体を EbsdSolverCore<false> へ移した (式は同じ)。最後の丸め max(0.0, sum) は、旧の意味
+		//   (NaN・負・−0・−∞ → +0、11-13 版の実測) をメモリの上のビットで当てる EfLegacyClampInPlace に替えた。生の和は _EBSDSolverRaw が返す
+		EbsdSolverCore<false>(bLen, nAtoms, tLen, eigenValues, eigenVectors, alpha, phaseNG, sigma, nullptr, 0.0, thicknesses, intensity, nullptr);
+		EfLegacyClampInPlace(intensity, tLen);
 	}
 
 	// 260316Cl 追加
@@ -714,146 +807,188 @@ extern "C" {
 		double intensity[],
 		double tdsIntensity[])
 	{
-		if (tLen == 0) return; // 261106Ch: 空出力ポインタに算術を行わない
-		auto vals = Map<Vec>((dcomplex*)eigenValues, bLen);
-		auto C = Map<Mat>((dcomplex*)eigenVectors, bLen, bLen);
-		auto a = Map<Vec>((dcomplex*)alpha, bLen);
-		auto P = Map<Mat>((dcomplex*)phaseNG, nAtoms, bLen);
-		auto U = Map<Mat>((dcomplex*)muBack, bLen, bLen);
+		// 261118Cl 変更 (単位 7 の第 1 段): 本体を EbsdSolverCore<true> へ移した (式は同じ)。丸めは EfLegacyClampInPlace (旧の意味をビットで)。生の和は _EBSDSolverWithTDSRaw が返す
+		EbsdSolverCore<true>(bLen, nAtoms, tLen, eigenValues, eigenVectors, alpha, phaseNG, sigma, muBack, tdsCoeff, thicknesses, intensity, tdsIntensity);
+		EfLegacyClampInPlace(intensity, tLen); EfLegacyClampInPlace(tdsIntensity, tLen);
+	}
 
-		// --- 弾性: S = B† diag(σ) B ---
-		// 260922Cl 修正: S = Bᵀ diag(σ) conj(B) (S_jj' = Σ_n σ_n B_nj conj(B_nj')。_EBSDSolver と同じ)
-		/* 261106Ch 変更前: 非局所源のみの呼出しでも捨てる局所源を計算していた。
-		Mat B(nAtoms, bLen);
-		B.noalias() = P * C * a.asDiagonal();
 
-		Mat sigB(nAtoms, bLen);
-		for (int n = 0; n < nAtoms; ++n)
-			sigB.row(n).noalias() = sigma[n] * B.row(n);
-		Mat S(bLen, bLen);
-		// S.noalias() = B.adjoint() * sigB; // 260922Cl 変更前 (正しい S の複素共役 = 転置。_EBSDSolver の注記参照)
-		S.noalias() = sigB.transpose() * B.conjugate();
-		*/
-		Mat S; // 261106Ch: nAtoms=0 は既存ABIで局所源なしを表す
-		if (nAtoms > 0)
+	// ===================== 261118Cl 追加 (codex2 の単位 6・7 の第 1 段) =====================
+	// どれも既存の export を変えずに足すだけ。managed は _NumericChecksAbiVersion と各 export の有無を確かめてから呼ぶ。
+	// 失敗のとき (EF_FAIL_NONFINITE_OUTPUT を除く) は出力を quiet NaN で埋める (前の方向の解やごみがもっともらしい値として残らないように)。
+	// diag は null 可。書くのは diagLength 個まで: [0] = LU のピボットの比 min|u_ii|/max|u_ii|、[1] = rcond (EF_VERIFY_RCOND)、
+	// [2] = EVD の残差 ‖AV−VΛ‖_F/(‖A‖_F‖V‖_F) (EF_VERIFY_RESIDUAL)、[3] = 境界の残差 ‖Vα−ψ₀‖/‖ψ₀‖ (EF_VERIFY_RESIDUAL)
+
+	EIGEN_FUNCS_API int _NumericChecksAbiVersion() { return 1; }
+
+	EIGEN_FUNCS_API int _EigenSolverChecked(int dim, double mat[], double eigenValues[], double eigenVectors[], int flags, double diag[], int diagLength)
+	{
+		if (dim <= 0 || !mat || !eigenValues || !eigenVectors) return EF_FAIL_ARGS;
+		const size_t nVal = (size_t)dim * 2, nVec = (size_t)dim * dim * 2;
+		try
 		{
-			Mat B(nAtoms, bLen);
-			B.noalias() = P * C * a.asDiagonal();
-
-			Mat sigB(nAtoms, bLen);
-			for (int n = 0; n < nAtoms; ++n)
-				sigB.row(n).noalias() = sigma[n] * B.row(n);
-			S.resize(bLen, bLen);
-			// S.noalias() = B.adjoint() * sigB; // 260922Cl 変更前 (正しい S の複素共役 = 転置。_EBSDSolver の注記参照)
-			S.noalias() = sigB.transpose() * B.conjugate();
+			ComplexEigenSolver<Mat> solver;
+			const int st = EfCheckedEvd(dim, mat, flags, solver);
+			if (st != EF_OK) { EfFillNaN(eigenValues, nVal); EfFillNaN(eigenVectors, nVec); return st; }
+			Map<Vec>((dcomplex*)eigenValues, dim).noalias() = solver.eigenvalues();
+			Map<Mat>((dcomplex*)eigenVectors, dim, dim).noalias() = solver.eigenvectors();
+			if (flags & EF_VERIFY_RESIDUAL) EfDiag(diag, diagLength, 2, EfEvdResidual(dim, mat, solver));
+			return EF_OK;
 		}
+		catch (const std::bad_alloc&) { EfFillNaN(eigenValues, nVal); EfFillNaN(eigenVectors, nVec); return EF_FAIL_OOM; }
+		catch (...) { EfFillNaN(eigenValues, nVal); EfFillNaN(eigenVectors, nVec); return EF_FAIL_UNKNOWN; }
+	}
 
-		// --- TDS: M = tdsCoeff × diag(α†) × C† × U × C × diag(α) ---
-		// 260922Cl 修正: ψ†Uψ = Σ_jj' M_jj' e^{2πi(γ_j' − conj γ_j) z} = Σ_jj' M_jj' e^{λ_j'j z} なので、λ_jj' の F と組むのは Mᵀ。
-		//   Mᵀ_jj' = tdsCoeff × α_j × [(C†UC)ᵀ]_jj' × conj(α_j')、(C†UC)ᵀ = Cᵀ Uᵀ conj(C)。U が Hermitian なら Mᵀ も Hermitian (下の上三角 2·Re はそのまま有効)
-		Mat CUC(bLen, bLen);
-		// CUC.noalias() = C.adjoint() * U * C; // 260922Cl 変更前
-		CUC.noalias() = C.transpose() * U.transpose() * C.conjugate();
-		for (int j = 0; j < bLen; ++j)
-			for (int jp = 0; jp < bLen; ++jp)
-				// CUC(j, jp) *= tdsCoeff * conj(a[j]) * a[jp]; // 260922Cl 変更前
-				CUC(j, jp) *= tdsCoeff * a[j] * conj(a[jp]);
-
-		// --- λ_{jj'} 事前計算 ---
-		Mat lam(bLen, bLen);
-		for (int j = 0; j < bLen; ++j)
-			for (int jp = 0; jp < bLen; ++jp)
-				lam(j, jp) = two_pi_i * (vals[j] - conj(vals[jp]));
-
-		// 260420Cl S, CUC, lam, expAccum, F はいずれも Hermitian → 対角 + 上三角 2·Re で sumS/sumM を半減。CUC の a[j]a[jp] 係数も Hermitian 性を保存
-
-		// 等間隔判定
-		// bool isUniform = (tLen >= 2) && (abs(thicknesses[1] - 2.0 * thicknesses[0]) < 1e-10); // 260922Cl 変更前 (先頭 2 点のみ。_EBSDSolver の注記参照)
-		bool isUniform = tLen >= 2; // 260922Cl 修正: 全点で t_k = (k+1)·t_0 を確認する
-		for (int t = 1; isUniform && t < tLen; ++t)
-			isUniform = abs(thicknesses[t] - (t + 1) * thicknesses[0]) <= 1e-9 * (t + 1) * abs(thicknesses[0]);
-
-		if (isUniform && tLen > 1)
+	EIGEN_FUNCS_API int _InverseChecked(int dim, double mat[], double inverse[], int flags, double diag[], int diagLength)
+	{
+		if (dim <= 0 || !mat || !inverse) return EF_FAIL_ARGS;
+		const size_t n = (size_t)dim * dim * 2;
+		try
 		{
-			double dt = thicknesses[0];
-			Mat expStep(bLen, bLen);
-			// 260420Cl expStep も Hermitian → 上三角計算 + 下三角 conj で埋める
-			for (int j = 0; j < bLen; ++j)
-			{
-				expStep(j, j) = exp(lam(j, j) * dt);
-				for (int jp = j + 1; jp < bLen; ++jp)
-				{
-					auto v = exp(lam(j, jp) * dt);
-					expStep(j, jp) = v;
-					expStep(jp, j) = conj(v);
-				}
-			}
-
-			Mat expAccum = expStep;
-
-			for (int t = 0; t < tLen; ++t)
-			{
-				double thick = thicknesses[t];
-				double sumSReal = 0, sumMReal = 0;
-				for (int j = 0; j < bLen; ++j)
-				{
-					auto l = lam(j, j);
-					// dcomplex F = (abs(l) < 1e-15) ? dcomplex(thick, 0) : (expAccum(j, j) - 1.0) / l; // 261106Ch 変更前
-					dcomplex F = IntegrateBlochExponential(l, thick, expAccum(j, j)); // 261106Ch
-					// sumSReal += (S(j, j) * F).real(); // 261106Ch 変更前
-					if (nAtoms > 0) sumSReal += (S(j, j) * F).real(); // 261106Ch
-					sumMReal += (CUC(j, j) * F).real();
-				}
-				for (int j = 0; j < bLen; ++j)
-					for (int jp = j + 1; jp < bLen; ++jp)
-					{
-						auto l = lam(j, jp);
-						// dcomplex F = (abs(l) < 1e-15) ? dcomplex(thick, 0) : (expAccum(j, jp) - 1.0) / l; // 261106Ch 変更前
-						dcomplex F = IntegrateBlochExponential(l, thick, expAccum(j, jp)); // 261106Ch
-						// sumSReal += 2.0 * (S(j, jp) * F).real(); // 261106Ch 変更前
-						if (nAtoms > 0) sumSReal += 2.0 * (S(j, jp) * F).real(); // 261106Ch
-						sumMReal += 2.0 * (CUC(j, jp) * F).real();
-					}
-				intensity[t] = max(0.0, sumSReal);
-				tdsIntensity[t] = max(0.0, sumMReal);
-
-				if (t < tLen - 1)
-					expAccum.array() *= expStep.array();
-			}
+			if (!EfAllFinite(mat, n)) { EfFillNaN(inverse, n); return EF_FAIL_NONFINITE_INPUT; }
+			PartialPivLU<Mat> lu(Map<Mat>((dcomplex*)mat, dim, dim)); // 同梱の Eigen の PartialPivLU::info() は常に Success なので、ピボットを自分で見る
+			double ratio;
+			if (!EfPivotsOk(lu, ratio)) { EfFillNaN(inverse, n); EfDiag(diag, diagLength, 0, 0.0); return EF_FAIL_SINGULAR; }
+			EfDiag(diag, diagLength, 0, ratio);
+			Map<Mat>((dcomplex*)inverse, dim, dim).noalias() = lu.inverse();
+			if (!EfAllFinite(inverse, n)) { EfFillNaN(inverse, n); return EF_FAIL_NONFINITE_SOLVE; }
+			if (flags & EF_VERIFY_RCOND) EfDiag(diag, diagLength, 1, lu.rcond());
+			return EF_OK;
 		}
-		else
+		catch (const std::bad_alloc&) { EfFillNaN(inverse, n); return EF_FAIL_OOM; }
+		catch (...) { EfFillNaN(inverse, n); return EF_FAIL_UNKNOWN; }
+	}
+
+	EIGEN_FUNCS_API int _PartialPivLuSolveChecked(int dim, double mat[], double vec[], double result[], int flags, double diag[], int diagLength)
+	{
+		if (dim <= 0 || !mat || !vec || !result) return EF_FAIL_ARGS;
+		const size_t nv = (size_t)dim * 2;
+		try
 		{
-			vector<dcomplex> modal(bLen); // 261106Ch: 非等間隔深さの指数を O(N) 回へ。関数内バッファのみ
-			for (int t = 0; t < tLen; ++t)
-			{
-				double thick = thicknesses[t];
-				const bool factored = TryBuildEbsdModalPhases(bLen, vals.data(), thick, modal.data()); // 261106Ch
-				double sumSReal = 0, sumMReal = 0;
-				for (int j = 0; j < bLen; ++j)
-				{
-					auto l = lam(j, j);
-					// dcomplex F = (abs(l) < 1e-15) ? dcomplex(thick, 0) : (exp(l * thick) - 1.0) / l; // 261106Ch 変更前
-					// dcomplex F = IntegrateBlochExponential(l, thick, exp(l * thick)); // 261106Ch 変更前
-					dcomplex F = IntegrateBlochExponential(l, thick, factored ? modal[j] * conj(modal[j]) : exp(l * thick)); // 261106Ch
-					// sumSReal += (S(j, j) * F).real(); // 261106Ch 変更前
-					if (nAtoms > 0) sumSReal += (S(j, j) * F).real(); // 261106Ch
-					sumMReal += (CUC(j, j) * F).real();
-				}
-				for (int j = 0; j < bLen; ++j)
-					for (int jp = j + 1; jp < bLen; ++jp)
-					{
-						auto l = lam(j, jp);
-						// dcomplex F = (abs(l) < 1e-15) ? dcomplex(thick, 0) : (exp(l * thick) - 1.0) / l; // 261106Ch 変更前
-					// dcomplex F = IntegrateBlochExponential(l, thick, exp(l * thick)); // 261106Ch 変更前
-					dcomplex F = IntegrateBlochExponential(l, thick, factored ? modal[j] * conj(modal[jp]) : exp(l * thick)); // 261106Ch
-						// sumSReal += 2.0 * (S(j, jp) * F).real(); // 261106Ch 変更前
-						if (nAtoms > 0) sumSReal += 2.0 * (S(j, jp) * F).real(); // 261106Ch
-						sumMReal += 2.0 * (CUC(j, jp) * F).real();
-					}
-				intensity[t] = max(0.0, sumSReal);
-				tdsIntensity[t] = max(0.0, sumMReal);
-			}
+			if (!EfAllFinite(mat, (size_t)dim * dim * 2) || !EfAllFinite(vec, nv)) { EfFillNaN(result, nv); return EF_FAIL_NONFINITE_INPUT; }
+			auto m = Map<Mat>((dcomplex*)mat, dim, dim);
+			auto v = Map<Vec>((dcomplex*)vec, dim);
+			PartialPivLU<Mat> lu(m);
+			double ratio;
+			if (!EfPivotsOk(lu, ratio)) { EfFillNaN(result, nv); EfDiag(diag, diagLength, 0, 0.0); return EF_FAIL_SINGULAR; }
+			EfDiag(diag, diagLength, 0, ratio);
+			auto r = Map<Vec>((dcomplex*)result, dim);
+			r.noalias() = lu.solve(v);
+			if (!EfAllFinite(result, nv)) { EfFillNaN(result, nv); return EF_FAIL_NONFINITE_SOLVE; }
+			if (flags & EF_VERIFY_RCOND) EfDiag(diag, diagLength, 1, lu.rcond());
+			if (flags & EF_VERIFY_RESIDUAL) { const double nv0 = v.norm(); EfDiag(diag, diagLength, 3, nv0 > 0 ? (m * r - v).norm() / nv0 : 0.0); }
+			return EF_OK;
 		}
+		catch (const std::bad_alloc&) { EfFillNaN(result, nv); return EF_FAIL_OOM; }
+		catch (...) { EfFillNaN(result, nv); return EF_FAIL_UNKNOWN; }
+	}
+
+	// CBED/STEM の伝播 (_CBEDSolver_Eigen と同じ量)。EVD → V の LU (ピボット) → α → result = V diag(α) Γ。result の非有限は EF_FAIL_NONFINITE_OUTPUT (計算した値は残す)
+	EIGEN_FUNCS_API int _CBEDSolver_EigenChecked(int dim, double potential[], double psi0[], int tDim, double thickness[], double result[], int flags, double diag[], int diagLength)
+	{
+		if (dim <= 0 || tDim < 0 || !potential || !psi0 || (tDim > 0 && (!thickness || !result))) return EF_FAIL_ARGS;
+		const size_t nOut = (size_t)dim * tDim * 2;
+		try
+		{
+			if (!EfAllFinite(psi0, (size_t)dim * 2) || !EfAllFinite(thickness, (size_t)tDim)) { EfFillNaN(result, nOut); return EF_FAIL_NONFINITE_INPUT; }
+			ComplexEigenSolver<Mat> solver;
+			int st = EfCheckedEvd(dim, potential, flags, solver);
+			if (st != EF_OK) { EfFillNaN(result, nOut); return st; }
+			const auto& values = solver.eigenvalues();
+			const auto& V = solver.eigenvectors();
+			PartialPivLU<Mat> lu(V);
+			double ratio;
+			if (!EfPivotsOk(lu, ratio)) { EfFillNaN(result, nOut); EfDiag(diag, diagLength, 0, 0.0); return EF_FAIL_SINGULAR; }
+			EfDiag(diag, diagLength, 0, ratio);
+			auto p0 = Map<Vec>((dcomplex*)psi0, dim);
+			Vec alpha = lu.solve(p0);
+			if (!EfAllFiniteM(alpha)) { EfFillNaN(result, nOut); return EF_FAIL_NONFINITE_SOLVE; }
+			if (flags & EF_VERIFY_RCOND) EfDiag(diag, diagLength, 1, lu.rcond());
+			if (flags & EF_VERIFY_RESIDUAL)
+			{
+				EfDiag(diag, diagLength, 2, EfEvdResidual(dim, potential, solver));
+				const double n0 = p0.norm(); EfDiag(diag, diagLength, 3, n0 > 0 ? (V * alpha - p0).norm() / n0 : 0.0);
+			}
+			if (tDim == 0) return EF_OK;
+			Mat vectors = V * alpha.asDiagonal();
+			Mat gamma = Mat(dim, tDim);
+			for (int t = 0; t < tDim; ++t)
+			{
+				const auto coeff2 = two_pi_i * thickness[t];
+				for (int g = 0; g < dim; ++g)
+					gamma(g, t) = exp(values[g] * coeff2);
+			}
+			Map<Mat>((dcomplex*)result, dim, tDim).noalias() = vectors * gamma;
+			return EfAllFinite(result, nOut) ? EF_OK : EF_FAIL_NONFINITE_OUTPUT;
+		}
+		catch (const std::bad_alloc&) { EfFillNaN(result, nOut); return EF_FAIL_OOM; }
+		catch (...) { EfFillNaN(result, nOut); return EF_FAIL_UNKNOWN; }
+	}
+
+	// _CBEDSolver_Eigen2 と同じ量 (λ・V・α・Tg) を検査つきで。失敗 (NONFINITE_OUTPUT を除く) では 4 つの出力を NaN で埋める
+	EIGEN_FUNCS_API int _CBEDSolver_Eigen2Checked(int dim, double potential[], double psi0[], int tDim, double thickness[], double Values[], double Vectors[], double Alphas[], double Tg[], int flags, double diag[], int diagLength)
+	{
+		if (dim <= 0 || tDim < 0 || !potential || !psi0 || !Values || !Vectors || !Alphas || (tDim > 0 && (!thickness || !Tg))) return EF_FAIL_ARGS;
+		const size_t nv = (size_t)dim * 2, nm = (size_t)dim * dim * 2, nOut = (size_t)dim * tDim * 2;
+		auto fail = [&](int st) { EfFillNaN(Values, nv); EfFillNaN(Vectors, nm); EfFillNaN(Alphas, nv); EfFillNaN(Tg, nOut); return st; };
+		try
+		{
+			if (!EfAllFinite(psi0, nv) || !EfAllFinite(thickness, (size_t)tDim)) return fail(EF_FAIL_NONFINITE_INPUT);
+			ComplexEigenSolver<Mat> solver;
+			int st = EfCheckedEvd(dim, potential, flags, solver);
+			if (st != EF_OK) return fail(st);
+			auto vals = Map<Vec>((dcomplex*)Values, dim);
+			auto vecs = Map<Mat>((dcomplex*)Vectors, dim, dim);
+			auto alphas = Map<Vec>((dcomplex*)Alphas, dim);
+			PartialPivLU<Mat> lu(solver.eigenvectors());
+			double ratio;
+			if (!EfPivotsOk(lu, ratio)) { EfDiag(diag, diagLength, 0, 0.0); return fail(EF_FAIL_SINGULAR); }
+			EfDiag(diag, diagLength, 0, ratio);
+			auto p0 = Map<Vec>((dcomplex*)psi0, dim);
+			Vec alpha = lu.solve(p0);
+			if (!EfAllFiniteM(alpha)) return fail(EF_FAIL_NONFINITE_SOLVE);
+			if (flags & EF_VERIFY_RCOND) EfDiag(diag, diagLength, 1, lu.rcond());
+			if (flags & EF_VERIFY_RESIDUAL)
+			{
+				EfDiag(diag, diagLength, 2, EfEvdResidual(dim, potential, solver));
+				const double n0 = p0.norm(); EfDiag(diag, diagLength, 3, n0 > 0 ? (solver.eigenvectors() * alpha - p0).norm() / n0 : 0.0);
+			}
+			vals.noalias() = solver.eigenvalues();
+			vecs.noalias() = solver.eigenvectors();
+			alphas.noalias() = alpha;
+			if (tDim == 0) return EF_OK;
+			auto tg = Map<Mat>((dcomplex*)Tg, dim, tDim);
+			Vec gamma_alpha = Vec(dim);
+			for (int t = 0; t < tDim; ++t)
+			{
+				const auto coeff2 = two_pi_i * thickness[t];
+				for (int g = 0; g < dim; ++g)
+					gamma_alpha[g] = exp(vals[g] * coeff2) * alphas[g];
+				tg.col(t).noalias() = vecs * gamma_alpha;
+			}
+			return EfAllFinite(Tg, nOut) ? EF_OK : EF_FAIL_NONFINITE_OUTPUT;
+		}
+		catch (const std::bad_alloc&) { return fail(EF_FAIL_OOM); }
+		catch (...) { return fail(EF_FAIL_UNKNOWN); }
+	}
+
+	// 生値の EBSD (clamp しない)。値の検査はしない (managed が源ごとに集計・判定する)。状態は引数・メモリ・例外だけ
+	EIGEN_FUNCS_API int _EBSDSolverRaw(int bLen, int nAtoms, int tLen, double eigenValues[], double eigenVectors[], double alpha[], double phaseNG[], double sigma[], double thicknesses[], double intensity[])
+	{
+		if (bLen < 0 || nAtoms < 0 || tLen < 0 || (tLen > 0 && (!intensity || !thicknesses))) return EF_FAIL_ARGS;
+		if (tLen > 0 && nAtoms > 0 && (bLen == 0 || !eigenValues || !eigenVectors || !alpha || !phaseNG || !sigma)) return EF_FAIL_ARGS;
+		try { EbsdSolverCore<false>(bLen, nAtoms, tLen, eigenValues, eigenVectors, alpha, phaseNG, sigma, nullptr, 0.0, thicknesses, intensity, nullptr); return EF_OK; }
+		catch (const std::bad_alloc&) { return EF_FAIL_OOM; }
+		catch (...) { return EF_FAIL_UNKNOWN; }
+	}
+
+	EIGEN_FUNCS_API int _EBSDSolverWithTDSRaw(int bLen, int nAtoms, int tLen, double eigenValues[], double eigenVectors[], double alpha[], double phaseNG[], double sigma[], double muBack[], double tdsCoeff, double thicknesses[], double intensity[], double tdsIntensity[])
+	{
+		if (bLen < 0 || nAtoms < 0 || tLen < 0 || (tLen > 0 && (!intensity || !tdsIntensity || !thicknesses))) return EF_FAIL_ARGS;
+		if (tLen > 0 && (bLen == 0 || !eigenValues || !eigenVectors || !alpha || !muBack || (nAtoms > 0 && (!phaseNG || !sigma)))) return EF_FAIL_ARGS;
+		try { EbsdSolverCore<true>(bLen, nAtoms, tLen, eigenValues, eigenVectors, alpha, phaseNG, sigma, muBack, tdsCoeff, thicknesses, intensity, tdsIntensity); return EF_OK; }
+		catch (const std::bad_alloc&) { return EF_FAIL_OOM; }
+		catch (...) { return EF_FAIL_UNKNOWN; }
 	}
 
 } // extern "C"

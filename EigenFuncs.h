@@ -78,4 +78,34 @@ extern "C" {
 		double tdsIntensity[]    // tLen個の double (TDS出力)
 	);
 
+	// ===================== 261118Cl 追加 (codex2 の単位 6・7 の第 1 段) =====================
+	// 状態の番号 (5・6・9 は DressedTail.h の DT_FAIL_ARGS・OOM・UNKNOWN と同じ値)
+	enum EigenFuncsStatus
+	{
+		EF_OK = 0,
+		EF_FAIL_NONFINITE_INPUT = 1,  // 入力 (A・ψ₀・厚さ) に非有限
+		EF_FAIL_EVD_NOCONV = 2,       // ComplexEigenSolver の info() が Success でない (未収束)
+		EF_FAIL_NONFINITE_EIGEN = 3,  // λ・V に非有限
+		EF_FAIL_SINGULAR = 4,         // LU のピボットが厳密に 0 か非有限
+		EF_FAIL_ARGS = 5,             // 引数の不正
+		EF_FAIL_OOM = 6,              // メモリの確保の失敗
+		EF_FAIL_NONFINITE_SOLVE = 7,  // α・逆行列に非有限
+		EF_FAIL_NONFINITE_OUTPUT = 8, // 最終の振幅に非有限 (計算した値は残す)
+		EF_FAIL_UNKNOWN = 9           // その他の例外
+	};
+	// 旗 (flags)
+	enum EigenFuncsFlags
+	{
+		EF_VERIFY_RCOND = 1,          // diag[1] = rcond (O(N²))
+		EF_VERIFY_RESIDUAL = 2,       // diag[2] = EVD の残差、diag[3] = 境界の残差 (O(N³)、検証モードだけ)
+		EF_TEST_FORCE_NOCONV = 4      // 試験専用: setMaxIterations(0) で未収束を起こす
+	};
+	EIGEN_FUNCS_API int _NumericChecksAbiVersion();
+	EIGEN_FUNCS_API int _EigenSolverChecked(int dim, double mat[], double eigenValues[], double eigenVectors[], int flags, double diag[], int diagLength);
+	EIGEN_FUNCS_API int _InverseChecked(int dim, double mat[], double inverse[], int flags, double diag[], int diagLength);
+	EIGEN_FUNCS_API int _PartialPivLuSolveChecked(int dim, double mat[], double vec[], double result[], int flags, double diag[], int diagLength);
+	EIGEN_FUNCS_API int _CBEDSolver_EigenChecked(int dim, double potential[], double psi0[], int tDim, double thickness[], double result[], int flags, double diag[], int diagLength);
+	EIGEN_FUNCS_API int _CBEDSolver_Eigen2Checked(int dim, double potential[], double psi0[], int tDim, double thickness[], double Values[], double Vectors[], double Alphas[], double Tg[], int flags, double diag[], int diagLength);
+	EIGEN_FUNCS_API int _EBSDSolverRaw(int bLen, int nAtoms, int tLen, double eigenValues[], double eigenVectors[], double alpha[], double phaseNG[], double sigma[], double thicknesses[], double intensity[]);
+	EIGEN_FUNCS_API int _EBSDSolverWithTDSRaw(int bLen, int nAtoms, int tLen, double eigenValues[], double eigenVectors[], double alpha[], double phaseNG[], double sigma[], double muBack[], double tdsCoeff, double thicknesses[], double intensity[], double tdsIntensity[]);
 } // extern "C"
