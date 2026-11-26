@@ -34,7 +34,8 @@ extern "C" {
 		double x2pY2 = xRot2hx2Inv + yRot2hy2Inv;
 
 		double lo = 1 + c * x2pY2, sqLo = sqrt(lo);
-		double l = 1 / (lo * sqLo * 2);
+		// double l = 1 / (lo * sqLo * 2); // 261126Cl 変更前 (積分が a/c)
+		double l = c / (lo * sqLo * 2); // 261126Cl 変更 (作者の決定 11-26): 正規化した 2D Cauchy (C# の Marquardt.PseudoVoigtDiff と同じ)。d3 の c / lo は q の微分から来るので別
 		double g = ln2 * exp(-ln2 * x2pY2);
 
 		double d1 = piInv * hxInv * hyInv;
@@ -58,7 +59,8 @@ extern "C" {
 		double hxInv = 1 / hx, hyInv = 1 / hy;
 		double x2plusY2 = xRot * xRot * hxInv * hxInv + yRot * yRot * hyInv * hyInv;
 		double g = ln2 * exp(-ln2 * x2plusY2);
-		double l = 1 / (2 * (1 + c * x2plusY2) * sqrt(1 + c * x2plusY2));
+		// double l = 1 / (2 * (1 + c * x2plusY2) * sqrt(1 + c * x2plusY2)); // 261126Cl 変更前
+		double l = c / (2 * (1 + c * x2plusY2) * sqrt(1 + c * x2plusY2)); // 261126Cl 変更: 正規化した 2D Cauchy (全平面の積分が a)
 		results[0] = a * (eta * l + (1 - eta) * g) * piInv * hxInv * hyInv;
 	}
 } // extern "C"
