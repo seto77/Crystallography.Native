@@ -22,7 +22,7 @@
 
 Rebuild only with the dedicated workflow in the parent repository, `.github/workflows/build-zgeev-x64.yml` ("Build fixed HASWELL EVD and GEMM archive", manual dispatch). It takes clang-cl from VS 18 and flang from the pinned conda packages (`recipe/conda-lock.json`), with both versions asserted by `recipe/build.py`, builds twice in clean directories, requires the two archives to be byte-identical, runs `recipe/smoke.c`, and checks both the checked-in archive and the rebuilt one against `win-x64/SHA256SUMS`. The artifact is uploaded even when a step fails. The same job runs the real Job Object OOM/retry test and the partial-return test (four live slots, two with one caller active, one at rest, zero after explicit detach).
 
-The preceding pinned archive passed the dedicated GitHub job (run 47072893452). Record the run for this update after applying the patches.
+The dedicated GitHub job [47119232707](https://github.com/seto77/ReciPro/actions/runs/47119232707) rebuilt this archive from source in two directories. Both builds and the checked-in archive matched SHA-256 `b1d8709fbe150a22eda11ce669bb4ed3a6ae68a739cea70c1a4a05433115d6f0` (261203Cl).
 
 Checklist for a new OpenBLAS or compiler version:
 
