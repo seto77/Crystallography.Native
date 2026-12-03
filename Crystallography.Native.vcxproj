@@ -311,6 +311,9 @@
     <!-- 261106Ch: shared stable Bloch thickness integral -->
     <ClInclude Include="BlochWaveIntegral.h" />
     <ClInclude Include="DressedTail.h" /><!-- 261110Cl 追加: EBSD のビーム選択の新方式 (着衣つきの裾) -->
+    <!-- 261203Cl 追加: shared size contract and parent-owned working slots. -->
+    <ClInclude Include="FixedBlas\lease.h" />
+    <ClInclude Include="FixedBlas\slot_config.h" />
     <ClInclude Include="EigenFuncs.h" />
     <ClInclude Include="HRTEM.h" />
     <ClInclude Include="PseudoVoigt.h" />
@@ -329,6 +332,18 @@
       <FloatingPointModel>Precise</FloatingPointModel>
       <WholeProgramOptimization>false</WholeProgramOptimization>
       <AdditionalIncludeDirectories>$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <!-- 261203Cl 追加: checked boundary belongs to the parent; compile the flang C ABI only in fixed-kernel flavors. -->
+    <ClCompile Include="FixedBlas\GemmChecked.cpp">
+      <FloatingPointModel>Precise</FloatingPointModel>
+      <WholeProgramOptimization>false</WholeProgramOptimization>
+      <AdditionalIncludeDirectories>$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="FixedBlas\adapter.c">
+      <ExcludedFromBuild Condition="!('$(Configuration)|$(Platform)'=='Release|x64' and ('$(NativeFlavor)'=='avx2' or '$(NativeFlavor)'=='avx512'))">true</ExcludedFromBuild>
+      <CompileAs>CompileAsC</CompileAs><PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <PreprocessorDefinitions>LLVM_FORTRAN;F_STATIC;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <FloatingPointModel>Precise</FloatingPointModel><WholeProgramOptimization>false</WholeProgramOptimization>
     </ClCompile>
     <ClCompile Include="Gemm.cpp">
       <FloatingPointModel>Precise</FloatingPointModel>

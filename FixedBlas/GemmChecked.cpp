@@ -6,7 +6,13 @@
 #include <limits>
 #include <new>
 #include <type_traits>
+#if defined(RECIPRO_ZGEEV) && !defined(RECIPRO_FIXED_GEMM)
+#define RECIPRO_FIXED_GEMM // 261203Cl 追加: fixed HASWELL kernel in optimized Release parents.
+#endif
 #ifndef RECIPRO_FIXED_GEMM
+#ifndef EIGEN_DONT_PARALLELIZE
+#define EIGEN_DONT_PARALLELIZE
+#endif
 #include "Eigen/Dense"
 #else
 extern "C" int recipro_blas_product(int single, char opA, char opB, int m, int n, int k,

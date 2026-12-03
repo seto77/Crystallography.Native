@@ -232,10 +232,13 @@ static void EbsdSolverCore(int bLen, int nAtoms, int tLen, double eigenValues[],
 extern "C" int zwork(int n);
 extern "C" int zsolve(int n,const dcomplex* a,dcomplex* w,dcomplex* v,
     dcomplex* scratch,dcomplex* work,int len,double* rw);
-static constexpr int EfZgeevMinDim = 384; // 261203Cl 追加: 実効の次元で分岐する
+// static constexpr int EfZgeevMinDim = 384; // 261203Cl 追加: 実効の次元で分岐する (261203Cl 変更前)
+static constexpr int EfZgeevMinDim = 320; // 261203Cl 変更: 384 → 320 (作者の回答 12-03 22:0x)。report_z10.md ④ で N 320〜383 の全条件 (Si・Au、外1/4/32、AVX2・AVX512) の
+//   ZGEEV / Eigen は 0.340〜0.849 (15 % 以上の差)。288 は最悪 0.939、240・256 は勝ち負けが割れたので下げない。測ったのは 1 台 (Ryzen 9 9950X)
 //   根拠 (report_z6.md §2、AVX512 の親・同じ入口): Si384 は Eigen 124.0 → 固定核 85.3 ms、外 32 並列は 1,082 → 416 ms。
-//   384 未満はこの固定物 (F-s) では測っていない。下げるなら N = 240〜352 を測ってから (貸出の 1 枚の確保が小さな N の多数並列で割に合うかも見る)。
-//   動かすときは、自己検査の nBig (Crystallography の NativeWrapper.NumericSelfTest.cs 項目 8) と xUnit NativeFixedKernelTests の 383・384・385 も一緒に動かす。
+//   261203Cl: N=240～384 の Si・Au、外1/4/32の同一親比較は report_z10.md を参照。256 では Eigen の列間隔対策を有効にした。
+//   261203Cl 変更前: 384 未満はこの固定物 (F-s) では測っていない。下げるなら N = 240〜352 を測ってから (貸出の 1 枚の確保が小さな N の多数並列で割に合うかも見る)。
+//   動かすときは、自己検査の nBig (Crystallography の NativeWrapper.NumericSelfTest.cs 項目 8) と xUnit NativeFixedKernelTests の境目の 3 点 (いまは 319・320・321) も一緒に動かす。
 #endif
 struct EfComplexEvd
 {

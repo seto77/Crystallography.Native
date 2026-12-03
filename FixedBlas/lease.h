@@ -1,7 +1,9 @@
-/* Private to the fixed, single-threaded HASWELL ZGEEV library. */
+/* 261203Cl: Parent-owned admission for fixed HASWELL EVD and GEMM. */
 #include <windows.h>
 #include <stdint.h>
-#define SLOT_BYTES ((SIZE_T)128 * 1024 * 1024)
+#include "slot_config.h"
+// 261203Cl 変更前: #define SLOT_BYTES ((SIZE_T)128 * 1024 * 1024)
+#define SLOT_BYTES ((SIZE_T)32 << RECIPRO_BLAS_BUFFER_EXPONENT)
 #define SLOT_LIMIT 32
 typedef struct { void *buffer; int busy; int status; } BlasLease;
 static LONG lease_key = -1;
@@ -14,12 +16,13 @@ static INIT_ONCE initialize_once = INIT_ONCE_STATIC_INIT;
 static SRWLOCK lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE capacity = CONDITION_VARIABLE_INIT;
 static unsigned in_use, limit;
-static void *idle_slots[SLOT_LIMIT];
-static unsigned idle_count;
+// 261203Cl 変更前: void *idle_slots[SLOT_LIMIT]; unsigned idle_count;
+static void * volatile idle_slot;
 // 261203Cl 追加
 BOOL WINAPI zgeev_notify(HINSTANCE module, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_DETACH && !reserved) {
-        while (idle_count) VirtualFree(idle_slots[--idle_count],0,MEM_RELEASE);
+        void *slot = InterlockedExchangePointer(&idle_slot, NULL);
+        if (slot) VirtualFree(slot, 0, MEM_RELEASE);
         if (lease_key >= 0) TlsFree((DWORD)lease_key);
     }
     return TRUE;
@@ -47,12 +50,13 @@ static BOOL CALLBACK initialize(PINIT_ONCE once, PVOID arg, PVOID *context) {
     DWORD key = TlsAlloc();
     if (key == TLS_OUT_OF_INDEXES) return FALSE;
     InterlockedExchange(&lease_key,(LONG)key);
-    limit = 1;
-    if (GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask) && process_mask) {
-        unsigned count = 0;
+    // 261203Cl 変更前: limit = 1; change it only on success with a nonempty mask.
+    unsigned count = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask)) {
+        if (!process_mask) count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
         for (; process_mask; process_mask &= process_mask - 1) ++count;
-        limit = count < SLOT_LIMIT ? count : SLOT_LIMIT;
     }
+    limit = count ? (count < SLOT_LIMIT ? count : SLOT_LIMIT) : 1;
     /* The stock allocator initializes these packing parameters on its first call. */
     blas_set_parameter();
     return TRUE;
@@ -60,8 +64,12 @@ static BOOL CALLBACK initialize(PINIT_ONCE once, PVOID arg, PVOID *context) {
 
 // 261203Cl 追加
 static void return_capacity(void *slot) {
+    // 261203Cl 変更前: idle_slots[idle_count++] = slot; --in_use; (under the pool lock).
+    // Publish at most one return. A caller can claim it while other leases are active.
+    if (slot && InterlockedCompareExchangePointer(&idle_slot, slot, NULL))
+        VirtualFree(slot, 0, MEM_RELEASE);
+    // The returning caller counts toward the limit until its surplus commit is gone.
     AcquireSRWLockExclusive(&lock);
-    if (slot) idle_slots[idle_count++] = slot;
     --in_use;
     WakeConditionVariable(&capacity);
     ReleaseSRWLockExclusive(&lock);
@@ -82,7 +90,8 @@ static int begin_lease(BlasLease *lease) {
 #endif
         if (!woke) { ReleaseSRWLockExclusive(&lock); return 6; }
     }
-    if (idle_count) lease->buffer = idle_slots[--idle_count];
+    // 261203Cl 変更前: if (idle_count) lease->buffer = idle_slots[--idle_count];
+    lease->buffer = InterlockedExchangePointer(&idle_slot, NULL);
     ++in_use;
 #ifdef ZGEEV_DIAGNOSTIC
     if ((LONG)in_use > peak_slots) peak_slots = in_use;

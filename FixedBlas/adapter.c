@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <limits.h>
 #include "lease.h"
-/* Interleaved complex double, column-major. GNU Fortran's trailing character widths
+/* Interleaved complex double, column-major. 261203Cl: LLVM flang's trailing character widths
    are size_t. The v0.3.34 C translation of ZGEEV has no trailing widths. */
 typedef struct {double re, im;} z;
 #if defined(GNU_FORTRAN) || defined(LLVM_FORTRAN)
