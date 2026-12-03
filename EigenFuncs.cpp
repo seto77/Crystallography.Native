@@ -228,14 +228,37 @@ static void EbsdSolverCore(int bLen, int nAtoms, int tLen, double eigenValues[],
 //   列の間隔 dim×16 B が 4,096 B の倍数だと QR の反復の読み書きがキャッシュの同じ組に集まり、両隣の次元の 3.2〜3.4 倍かかっていた
 //   (Si768 の QR 2,614 → 629 ms。作者 12-03 の決定、codex2 zgeev 第 3 回 .project-guidance/reports/codex2_261203_zgeev/report_z3.md)。
 //   数学の次元・入力・固有対は同じ (差は丸めの誤差の範囲)。失敗 (未収束) のときは λ・V を quiet NaN で埋める (旧の生の入口は未初期化の値を写していた)
+#ifdef RECIPRO_ZGEEV
+extern "C" int zwork(int n);
+extern "C" int zsolve(int n,const dcomplex* a,dcomplex* w,dcomplex* v,
+    dcomplex* scratch,dcomplex* work,int len,double* rw);
+static constexpr int EfZgeevMinDim = 384; // 261203Cl 追加: 実効の次元で分岐する
+#endif
 struct EfComplexEvd
 {
+    int status = EF_OK; // 261203Cl 追加: 固定核の状態を全入口へ返す
 	ComputationInfo info = Success;
 	VectorXcd values;
 	MatrixXcd vectors;
 	// forceNoConv = 試験専用 (EF_TEST_FORCE_NOCONV、収束しない場合の対照)。in-place の Ref 版は構築と同時に解くので、この場合だけは従来の形で解く
 	void compute(int dim, const dcomplex* a, bool forceNoConv = false)
 	{
+#ifdef RECIPRO_ZGEEV
+        if (dim >= EfZgeevMinDim && !forceNoConv) { // 261203Cl 追加
+            values.resize(dim); vectors.resize(dim,dim);
+            int len = zwork(dim);
+            if (len > 0) {
+                MatrixXcd scratch(dim,dim); VectorXcd work(len); VectorXd rw(2 * Eigen::Index(dim));
+                status = zsolve(dim,a,values.data(),vectors.data(),scratch.data(),work.data(),len,rw.data());
+            } else status = EF_FAIL_ARGS;
+            if (status != EF_OK) {
+                info = NumericalIssue;
+                EfFillNaN(reinterpret_cast<double*>(values.data()),2ULL*dim);
+                EfFillNaN(reinterpret_cast<double*>(vectors.data()),2ULL*dim*dim);
+            }
+            return;
+        }
+#endif
 		if (dim % 256 == 0 && !forceNoConv)
 		{
 			MatrixXcd buffer(dim + 1, dim);
@@ -268,6 +291,7 @@ static int EfCheckedEvd(int dim, const double* mat, int flags, EfComplexEvd& sol
 {
 	if (!EfAllFinite(mat, (size_t)dim * dim * 2)) return EF_FAIL_NONFINITE_INPUT;
 	solver.compute(dim, (const dcomplex*)mat, (flags & EF_TEST_FORCE_NOCONV) != 0); // 試験専用の旗: 収束しない場合の対照
+	if (solver.status != EF_OK) return solver.status; // 261203Cl 追加
 	if (solver.info != Success) return EF_FAIL_EVD_NOCONV;
 	if (!EfAllFiniteM(solver.values) || !EfAllFiniteM(solver.vectors)) return EF_FAIL_NONFINITE_EIGEN;
 	return EF_OK;
@@ -571,12 +595,12 @@ extern "C" {
 
 	//複素非対称行列の固有値、固有ベクトルを求める
 	EIGEN_FUNCS_API void _EigenSolver(int dim, double mat[], double eigenValues[], double eigenVectors[])
-	{
+	try {
 		// ComplexEigenSolver<Mat> solver(Map<Mat>((dcomplex*)mat, dim, dim)); // 261203Cl 変更前
 		EfComplexEvd solver; solver.compute(dim, (const dcomplex*)mat); // 261203Cl 変更: 256 の倍数の次元の遅さの対処 (EfComplexEvd)
 		Map<Vec>((dcomplex*)eigenValues, dim).noalias() = solver.values;
 		Map<Mat>((dcomplex*)eigenVectors, dim, dim).noalias() = solver.vectors;
-	}
+	} catch (const std::bad_alloc&) { /* 261203Cl 変更: legacy の失敗出力 */ EfFillNaN(eigenValues,2ULL*dim); EfFillNaN(eigenVectors,2ULL*dim*dim); }
 
 	//複素非対称行列の行列指数を求める
 	EIGEN_FUNCS_API void _MatrixExponential(int dim, double mat[], double results[])
@@ -587,11 +611,15 @@ extern "C" {
 
 	//CBEDソルバー
 	EIGEN_FUNCS_API void _CBEDSolver_Eigen(int dim, double potential[], double psi0[], int tDim, double thickness[], double result[])
-	{
+	try {
 		// ComplexEigenSolver<Mat> solver(Map<Mat>((dcomplex*)potential, dim, dim)); // 261203Cl 変更前 (3 行。values = solver.eigenvalues()、V = solver.eigenvectors())
 		// auto values = solver.eigenvalues();
 		// Mat vectors = solver.eigenvectors() * solver.eigenvectors().partialPivLu().solve(Map<Vec>((dcomplex*)psi0, dim)).asDiagonal();
 		EfComplexEvd solver; solver.compute(dim, (const dcomplex*)potential); // 261203Cl 変更: 256 の倍数の次元の遅さの対処 (EfComplexEvd)
+        if (solver.status != EF_OK) {
+            EfFillNaN(result,2ULL*dim*tDim);
+            return;
+        }
 		const auto& values = solver.values;
 		Mat vectors = solver.vectors * solver.vectors.partialPivLu().solve(Map<Vec>((dcomplex*)psi0, dim)).asDiagonal();
 
@@ -604,11 +632,11 @@ extern "C" {
 		}
 
 		Map<Mat>((dcomplex*)result, dim, tDim).noalias() = vectors * gamma;
-	}
+	} catch (const std::bad_alloc&) { /* 261203Cl 変更: legacy の失敗出力 */ EfFillNaN(result,2ULL*dim*tDim); }
 
 	//CBEDソルバー. 固有値、固有ベクトル、αも返す
 	EIGEN_FUNCS_API void _CBEDSolver_Eigen2(int dim, double potential[], double psi0[], int tDim, double thickness[], double Values[], double Vectors[], double Alphas[], double Tg[])
-	{
+	try {
 		auto vals = Map<Vec>((dcomplex*)Values, dim);
 		auto vecs = Map<Mat>((dcomplex*)Vectors, dim, dim);
 		auto alphas = Map<Vec>((dcomplex*)Alphas, dim);
@@ -618,6 +646,11 @@ extern "C" {
 		// vals.noalias() = solver.eigenvalues();
 		// vecs.noalias() = solver.eigenvectors();
 		EfComplexEvd solver; solver.compute(dim, (const dcomplex*)potential); // 261203Cl 変更: 256 の倍数の次元の遅さの対処 (EfComplexEvd)
+        if (solver.status != EF_OK) {
+            EfFillNaN(Values,2ULL*dim); EfFillNaN(Vectors,2ULL*dim*dim);
+            EfFillNaN(Alphas,2ULL*dim); EfFillNaN(Tg,2ULL*dim*tDim);
+            return;
+        }
 		vals.noalias() = solver.values;
 		vecs.noalias() = solver.vectors;
 		alphas.noalias() = vecs.partialPivLu().solve(Map<Vec>((dcomplex*)psi0, dim));
@@ -629,7 +662,7 @@ extern "C" {
 				gamma_alpha[g] = exp(vals[g] * coeff2) * alphas[g];
 			tg.col(t).noalias() = vecs * gamma_alpha;
 		}
-	}
+	} catch (const std::bad_alloc&) { /* 261203Cl 変更: legacy の失敗出力 */ EfFillNaN(Values,2ULL*dim); EfFillNaN(Vectors,2ULL*dim*dim); EfFillNaN(Alphas,2ULL*dim); EfFillNaN(Tg,2ULL*dim*tDim); }
 
 	// 260704Cl 追加: Hermitian化 + 吸収摂動 CBED ソルバー (ReciPro_BetheMethod高速化提案.md §8 Phase H0 検証用)
 	// 260829Cl 変更: managed getEigenMatrix の P 除算が列割り M = B̃D_P⁻¹ から行割り A = D_P⁻¹B̃ へ修正されたのに追随し、

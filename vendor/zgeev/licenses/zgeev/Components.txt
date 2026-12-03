@@ -1,0 +1,1 @@
+OpenBLAS 0.3.34 (HASWELL LP64), including LAPACK and portions of GotoBLAS. Local changes to option strings, checked allocation, and lease-based EVD and C/Z GEMM. LLVM compiler-rt 22.1.8 contributes divdc3.c.obj (Apache-2.0 WITH LLVM-exception). No flang-rt or GNU runtime objects. See the accompanying notices.

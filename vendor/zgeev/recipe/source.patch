@@ -1,0 +1,182 @@
+--- a/lapack-netlib/SRC/zhseqr.f
++++ b/lapack-netlib/SRC/zhseqr.f
+@@ -351,7 +351,10 @@
+ *     .. Intrinsic Functions ..
+       INTRINSIC          DBLE, DCMPLX, MAX, MIN
+ *     ..
++      CHARACTER*2        OPTS
+ *     .. Executable Statements ..
++      OPTS(1:1) = JOB
++      OPTS(2:2) = COMPZ
+ *
+ *     ==== Decode and check the input parameters. ====
+ *
+@@ -428,7 +431,7 @@
+ *
+ *        ==== ZLAHQR/ZLAQR0 crossover point ====
+ *
+-         NMIN = ILAENV( 12, 'ZHSEQR', JOB( : 1 ) // COMPZ( : 1 ), N,
++         NMIN = ILAENV( 12, 'ZHSEQR', OPTS, N,
+      $          ILO, IHI, LWORK )
+          NMIN = MAX( NTINY, NMIN )
+ *
+--- a/lapack-netlib/SRC/zlarft.f
++++ b/lapack-netlib/SRC/zlarft.f
+@@ -205,7 +205,10 @@
+ *     Based on the algorithm of Elmroth and Gustavson,
+ *     IBM J. Res. Develop. Vol 44 No. 4 July 2000.
+ *     ..
++      CHARACTER*2        OPTS
+ *     .. Executable Statements ..
++      OPTS(1:1) = DIRECT
++      OPTS(2:2) = STOREV
+ *
+ *     Quick return if possible
+ *
+@@ -222,7 +225,7 @@
+ *
+ *     Determine when to cross over into the level 2 based implementation
+ *
+-      NX = ILAENV(3, "ZLARFT", DIRECT // STOREV, N, K, -1, -1)
++      NX = ILAENV(3, "ZLARFT", OPTS, N, K, -1, -1)
+       IF(K.LT.NX) THEN
+          CALL ZLARFT_LVL2(DIRECT, STOREV, N, K, V, LDV, TAU, T, LDT)
+          RETURN
+--- a/lapack-netlib/SRC/ztrevc3.f
++++ b/lapack-netlib/SRC/ztrevc3.f
+@@ -294,7 +294,10 @@
+ *     .. Statement Function definitions ..
+       CABS1( CDUM ) = ABS( DBLE( CDUM ) ) + ABS( DIMAG( CDUM ) )
+ *     ..
++      CHARACTER*2        OPTS
+ *     .. Executable Statements ..
++      OPTS(1:1) = SIDE
++      OPTS(2:2) = HOWMNY
+ *
+ *     Decode and test the input parameters
+ *
+@@ -320,7 +323,7 @@
+       END IF
+ *
+       INFO = 0
+-      NB = ILAENV( 1, 'ZTREVC', SIDE // HOWMNY, N, -1, -1, -1 )
++      NB = ILAENV( 1, 'ZTREVC', OPTS, N, -1, -1, -1 )
+       MAXWRK = MAX( 1, N + 2*N*NB )
+       WORK(1) = MAXWRK
+       RWORK(1) = MAX( 1, N )
+--- a/lapack-netlib/SRC/zunmhr.f
++++ b/lapack-netlib/SRC/zunmhr.f
+@@ -205,7 +205,10 @@
+ *     .. Intrinsic Functions ..
+       INTRINSIC          MAX, MIN
+ *     ..
++      CHARACTER*2        OPTS
+ *     .. Executable Statements ..
++      OPTS(1:1) = SIDE
++      OPTS(2:2) = TRANS
+ *
+ *     Test the input arguments
+ *
+@@ -246,9 +249,9 @@
+ *
+       IF( INFO.EQ.0 ) THEN
+          IF( LEFT ) THEN
+-            NB = ILAENV( 1, 'ZUNMQR', SIDE // TRANS, NH, N, NH, -1 )
++            NB = ILAENV( 1, 'ZUNMQR', OPTS, NH, N, NH, -1 )
+          ELSE
+-            NB = ILAENV( 1, 'ZUNMQR', SIDE // TRANS, M, NH, NH, -1 )
++            NB = ILAENV( 1, 'ZUNMQR', OPTS, M, NH, NH, -1 )
+          END IF
+          LWKOPT = NW*NB
+          WORK( 1 ) = LWKOPT
+--- a/lapack-netlib/SRC/zunmqr.f
++++ b/lapack-netlib/SRC/zunmqr.f
+@@ -199,7 +199,10 @@
+ *     .. Intrinsic Functions ..
+       INTRINSIC          MAX, MIN
+ *     ..
++      CHARACTER*2        OPTS
+ *     .. Executable Statements ..
++      OPTS(1:1) = SIDE
++      OPTS(2:2) = TRANS
+ *
+ *     Test the input arguments
+ *
+@@ -239,7 +242,7 @@
+ *
+ *        Compute the workspace requirements
+ *
+-         NB = MIN( NBMAX, ILAENV( 1, 'ZUNMQR', SIDE // TRANS, M, N,
++         NB = MIN( NBMAX, ILAENV( 1, 'ZUNMQR', OPTS, M, N,
+      $             K,
+      $        -1 ) )
+           LWKOPT = NW*NB + LDT*NB
+@@ -265,7 +268,7 @@
+       IF( NB.GT.1 .AND. NB.LT.K ) THEN
+          IF( LWORK.LT.LWKOPT ) THEN
+              NB = LWORK / (LDWORK + LDT)
+-            NBMIN = MAX( 2, ILAENV( 2, 'ZUNMQR', SIDE // TRANS, M, N,
++            NBMIN = MAX( 2, ILAENV( 2, 'ZUNMQR', OPTS, M, N,
+      $                   K,
+      $              -1 ) )
+          END IF
+--- a/interface/zgemv.c
++++ b/interface/zgemv.c
+@@ -243,6 +243,7 @@
+   // for alignment
+   buffer_size = (buffer_size + 3) & ~3;
+   STACK_ALLOC(buffer_size, FLOAT, buffer);
++  if (buffer == NULL) return; /* private ZGEEV adapter records the failed lease */
+ 
+ #if defined(ARCH_X86_64) && defined(MAX_STACK_ALLOC) && MAX_STACK_ALLOC > 0
+   // cgemv_t.S return NaN if there are NaN or Inf in the buffer (see bug #746)
+--- a/interface/ztrmv.c
++++ b/interface/ztrmv.c
+@@ -252,6 +252,7 @@
+       buffer_size += n * 2;
+   }
+   STACK_ALLOC(buffer_size, FLOAT, buffer);
++  if (buffer == NULL) return; /* private ZGEEV adapter records the failed lease */
+ 
+ #ifdef SMP
+   if (nthreads == 1) {
+--- a/interface/zger.c
++++ b/interface/zger.c
+@@ -216,6 +216,7 @@
+   if (incx < 0) x -= (m - 1) * incx * 2;
+ 
+   STACK_ALLOC(2 * m, FLOAT, buffer);
++  if (buffer == NULL) return; /* private ZGEEV adapter records the failed lease */
+ 
+ #ifdef SMPTEST
+   // Threshold chosen so that speed-up is > 1 on a Xeon E5-2630
+--- a/interface/ztrsv.c
++++ b/interface/ztrsv.c
+@@ -206,6 +206,7 @@
+   if (incx < 0 ) x -= (n - 1) * incx * 2;
+ 
+   buffer = (FLOAT *)blas_memory_alloc(1);
++  if (buffer == NULL) return; /* private ZGEEV adapter records the failed lease */
+ 
+   (trsv[(trans<<2) | (uplo<<1) | unit])(n, a, lda, x, incx, buffer);
+ 
+--- a/interface/gemm.c
++++ b/interface/gemm.c
+@@ -697,6 +697,7 @@
+ #endif
+ 
+   buffer = (XFLOAT *)blas_memory_alloc(0);
++  if (buffer == NULL) return; /* private ZGEEV adapter records the failed lease */
+ 
+ //For LOONGARCH64, applying an offset to the buffer is essential
+ //for minimizing cache conflicts and optimizing performance.
+--- a/interface/trsm.c
++++ b/interface/trsm.c
+@@ -395,6 +395,7 @@
+   FUNCTION_PROFILE_START();
+ 
+   buffer = (FLOAT *)blas_memory_alloc(0);
++  if (buffer == NULL) return; /* private ZGEEV adapter records the failed lease */
+ 
+   sa = (FLOAT *)((BLASLONG)buffer + GEMM_OFFSET_A);
+   sb = (FLOAT *)(((BLASLONG)sa + ((GEMM_P * GEMM_Q * COMPSIZE * SIZE + GEMM_ALIGN) & ~GEMM_ALIGN)) + GEMM_OFFSET_B);

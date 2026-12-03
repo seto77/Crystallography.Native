@@ -323,6 +323,12 @@
     <ClCompile Include="dllmain.cpp" />
     <ClCompile Include="DressedTail.cpp" /><!-- 261110Cl 追加 -->
     <ClCompile Include="EigenFuncs.cpp" />
+    <!-- 261203Cl 追加: generic / ARM64 share the checked contract and use Eigen. -->
+    <ClCompile Include="Gemm.cpp">
+      <FloatingPointModel>Precise</FloatingPointModel>
+      <WholeProgramOptimization>false</WholeProgramOptimization>
+      <AdditionalIncludeDirectories>$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
     <!-- 261118Cl 追加 (codex2 第 6 回): 有限性・ピボットの判定と旧の丸め。本体の /fp:fast と LTO の下では判定が畳まれるので、このファイルだけ Precise・LTO なし (NumericBits.h) -->
     <ClCompile Include="NumericBits.cpp">
       <FloatingPointModel>Precise</FloatingPointModel>
@@ -343,5 +349,13 @@
     <MSBuild Projects="$(MSBuildProjectFullPath)" Targets="Build" Properties="Configuration=$(Configuration);Platform=$(Platform);NativeFlavor=avx2;BuildAllNativeVariants=false" />
     <MSBuild Projects="$(MSBuildProjectFullPath)" Targets="Build" Properties="Configuration=$(Configuration);Platform=$(Platform);NativeFlavor=avx512;BuildAllNativeVariants=false" />
   </Target>
+  <!-- 261203Cl 追加: The fixed archive shares the parent's static CRT and packing pool. -->
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64' and ('$(NativeFlavor)'=='avx2' or '$(NativeFlavor)'=='avx512')">
+    <ClCompile><PreprocessorDefinitions>RECIPRO_ZGEEV;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+    <Link>
+      <AdditionalDependencies>$(ProjectDir)vendor\zgeev\win-x64\zgeev-s.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalOptions>/NODEFAULTLIB:flang_rt.runtime.static.lib /NODEFAULTLIB:clang_rt.builtins-x86_64.lib %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
