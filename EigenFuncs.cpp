@@ -233,10 +233,14 @@ extern "C" int zwork(int n);
 extern "C" int zsolve(int n,const dcomplex* a,dcomplex* w,dcomplex* v,
     dcomplex* scratch,dcomplex* work,int len,double* rw);
 static constexpr int EfZgeevMinDim = 384; // 261203Cl 追加: 実効の次元で分岐する
+//   根拠 (report_z6.md §2、AVX512 の親・同じ入口): Si384 は Eigen 124.0 → 固定核 85.3 ms、外 32 並列は 1,082 → 416 ms。
+//   384 未満はこの固定物 (F-s) では測っていない。下げるなら N = 240〜352 を測ってから (貸出の 1 枚の確保が小さな N の多数並列で割に合うかも見る)。
+//   動かすときは、自己検査の nBig (Crystallography の NativeWrapper.NumericSelfTest.cs 項目 8) と xUnit NativeFixedKernelTests の 383・384・385 も一緒に動かす。
 #endif
 struct EfComplexEvd
 {
     int status = EF_OK; // 261203Cl 追加: 固定核の状態を全入口へ返す
+    int backend = 0; // 261203Cl 追加: この計算に使った実装 (0 = Eigen、1 = 同梱の ZGEEV が成功)。_EigenSolverChecked が diag[4] に返す
 	ComputationInfo info = Success;
 	VectorXcd values;
 	MatrixXcd vectors;
@@ -250,6 +254,7 @@ struct EfComplexEvd
             if (len > 0) {
                 MatrixXcd scratch(dim,dim); VectorXcd work(len); VectorXd rw(2 * Eigen::Index(dim));
                 status = zsolve(dim,a,values.data(),vectors.data(),scratch.data(),work.data(),len,rw.data());
+                if (status == EF_OK) backend = 1; // 261203Cl 追加
             } else status = EF_FAIL_ARGS;
             if (status != EF_OK) {
                 info = NumericalIssue;
@@ -882,7 +887,9 @@ extern "C" {
 	// どれも既存の export を変えずに足すだけ。managed は _NumericChecksAbiVersion と各 export の有無を確かめてから呼ぶ。
 	// 失敗のとき (EF_FAIL_NONFINITE_OUTPUT を除く) は出力を quiet NaN で埋める (前の方向の解やごみがもっともらしい値として残らないように)。
 	// diag は null 可。書くのは diagLength 個まで: [0] = LU のピボットの比 min|u_ii|/max|u_ii|、[1] = rcond (EF_VERIFY_RCOND)、
-	// [2] = EVD の残差 ‖AV−VΛ‖_F/(‖A‖_F‖V‖_F) (EF_VERIFY_RESIDUAL)、[3] = 境界の残差 ‖Vα−ψ₀‖/‖ψ₀‖ (EF_VERIFY_RESIDUAL)
+	// [2] = EVD の残差 ‖AV−VΛ‖_F/(‖A‖_F‖V‖_F) (EF_VERIFY_RESIDUAL)、[3] = 境界の残差 ‖Vα−ψ₀‖/‖ψ₀‖ (EF_VERIFY_RESIDUAL)、
+	// [4] = 261203Cl 追加: EVD に使った実装 (0 = Eigen、1 = 同梱の ZGEEV)。_EigenSolverChecked が成功のときだけ、旗に依らず書く
+	//       (配布する親が黙って Eigen に戻っていないかを自己検査が確かめる。managed は長さ 5 以上の diag を渡したときだけ受け取る)
 
 	EIGEN_FUNCS_API int _NumericChecksAbiVersion() { return 1; }
 
@@ -899,6 +906,7 @@ extern "C" {
 			Map<Vec>((dcomplex*)eigenValues, dim).noalias() = solver.values;
 			Map<Mat>((dcomplex*)eigenVectors, dim, dim).noalias() = solver.vectors;
 			if (flags & EF_VERIFY_RESIDUAL) EfDiag(diag, diagLength, 2, EfEvdResidual(dim, mat, solver));
+			EfDiag(diag, diagLength, 4, solver.backend); // 261203Cl 追加
 			return EF_OK;
 		}
 		catch (const std::bad_alloc&) { EfFillNaN(eigenValues, nVal); EfFillNaN(eigenVectors, nVec); return EF_FAIL_OOM; }

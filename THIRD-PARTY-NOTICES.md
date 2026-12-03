@@ -62,7 +62,7 @@ project's sources.
 | --- | --- |
 | Component | OpenBLAS 0.3.34 with its bundled reference LAPACK and GotoBLAS-derived kernels, plus one LLVM compiler-rt object (`divdc3`, complex division) |
 | Purpose | Complex general eigenvalue decomposition (ZGEEV, used for effective N >= 384) and checked complex GEMM (`_CGemmChecked`, `_ZGemmChecked`), statically linked into `Crystallography.Native.avx2.dll` and `Crystallography.Native.avx512.dll` |
-| Form | Fixed static archive `vendor/zgeev/win-x64/zgeev-s.lib` (sha256 `be12fd017df3b3dfd93e05c6b634f27aee3415e35bcb948fbd85502914977dfd`), built from source by `vendor/zgeev/recipe` with VS 18 clang-cl 22.1.3 (C and assembly) and conda-forge flang 22.1.8 (Fortran); HASWELL kernels, LP64, one internal thread. The generic and win-arm64 builds do not contain it (they implement the same GEMM entry points with Eigen) |
+| Form | Fixed static archive `vendor/zgeev/win-x64/zgeev-s.lib` (its sha256 is recorded once, in `vendor/zgeev/win-x64/SHA256SUMS`), built from source by `vendor/zgeev/recipe` with VS 18 clang-cl 22.1.3 (C and assembly) and conda-forge flang 22.1.8 (Fortran); HASWELL kernels, LP64, one internal thread. The generic and win-arm64 builds do not contain it (they implement the same GEMM entry points with Eigen) |
 | Upstream | <https://github.com/OpenMathLib/OpenBLAS> (tag v0.3.34, source tarball sha256 `cd7e129868320cc2d033afa920e31202dfe0b8066a5b66661900ccc0f197dfed`) |
 | License | BSD-3-Clause (OpenBLAS, LAPACK), BSD-2-Clause (GotoBLAS), per-kernel notices, Apache-2.0 WITH LLVM-exception (compiler-rt) |
 | Notices | `vendor/zgeev/licenses/zgeev/` (shipped beside the x64 DLLs as `licenses/zgeev/`) |
