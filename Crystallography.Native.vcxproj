@@ -324,6 +324,12 @@
     <ClCompile Include="DressedTail.cpp" /><!-- 261110Cl 追加 -->
     <ClCompile Include="EigenFuncs.cpp" />
     <!-- 261203Cl 追加: generic / ARM64 share the checked contract and use Eigen. -->
+    <!-- 261203Cl 追加: finite checks in the Hermitian pencil. -->
+    <ClCompile Include="TailPencil.cpp">
+      <FloatingPointModel>Precise</FloatingPointModel>
+      <WholeProgramOptimization>false</WholeProgramOptimization>
+      <AdditionalIncludeDirectories>$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
     <ClCompile Include="Gemm.cpp">
       <FloatingPointModel>Precise</FloatingPointModel>
       <WholeProgramOptimization>false</WholeProgramOptimization>
