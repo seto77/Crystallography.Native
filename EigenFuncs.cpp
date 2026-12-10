@@ -403,9 +403,27 @@ extern "C" {
 	EIGEN_FUNCS_API void _STEM_InelasticQ(int dim, int lDim, int entryCount,
 		double _Uq[], double _tcAll[], int kIndices[], int n4[], double r4[], double _lenzAll[], double _sumD[])
 	{
-		constexpr int TILE = 64;
+		// constexpr int TILE = 64; // 261210Cl 変更前
+		// 261210Cl 変更 (作者の指示「高速化の道を」、codex2 第 15・16 回): 列の区画の幅を基底の本数 dim で二段に、呼び出しごとに決める。
+		//  区画ごとに Eigen の行列積を呼び直し、そのたびに Uq (dim×dim) を詰め直す。BetheBench の実測 (Si [001]、div 132、80 スライス、InelasticQ の秒、
+		//  Ryzen 9 9950X・32 スレッド。.project-guidance/reports/codex2_261209_reference/results_261209.md (ab)・(ac)):
+		//   本数   幅 64   幅 1024 (または 512)
+		//   205    19.1    29.1 (512)
+		//   273    44.6    49.5
+		//   305    50.5    56.2 (512)
+		//   357    98.5    55.4
+		//   385   116.6    65.1
+		//   437   138.0    86.2
+		//  切替は本数で決まり、HOLZ の両側かどうかには依らない。305 と 357 の間で幅 64 が急に遅くなる (N² の比を超える)。
+		//  理由は未確定: スレッドを 8 本 (L3 の取り分 4 倍) にすると 357 本の差は 1.78 倍 → 1.39 倍に縮むので、L3 の奪い合いは一部の説明にとどまる。
+		//  Eigen の kc の分割 (この機械で 208) は 305 本でも 357 本でも同じ回数なので説明にならない。しきい値 336 は未測定の帯の中に置いた値。
+		//  環境変数 RECIPRO_STEM_TILE (正の整数) で幅を固定できる (計測用、プロセスの初めに一度だけ読む)。確保は min(幅, entryCount) 列。数値は幅に依らず丸めの範囲で同じ
+		static const int tileEnv = [] { const char* s = std::getenv("RECIPRO_STEM_TILE"); int v = s ? std::atoi(s) : 0; return v > 0 ? v : 0; }();
+		const int tileWidth = tileEnv > 0 ? tileEnv : (dim >= 336 ? 1024 : 64);
+		const int TILE = entryCount < tileWidth ? (entryCount > 0 ? entryCount : 1) : tileWidth;
 		static thread_local std::vector<dcomplex> tcTile, wTile;
-		if ((int)tcTile.size() < dim * TILE)
+		// if ((int)tcTile.size() < dim * TILE) // 261210Cl 変更前
+		if (tcTile.size() < (size_t)dim * TILE) // 261210Cl 変更: 大きい幅で int の積があふれないように
 		{
 			tcTile.resize((size_t)dim * TILE);
 			wTile.resize((size_t)dim * TILE);
