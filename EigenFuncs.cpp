@@ -419,7 +419,13 @@ extern "C" {
 		//  Eigen の kc の分割 (この機械で 208) は 305 本でも 357 本でも同じ回数なので説明にならない。しきい値 336 は未測定の帯の中に置いた値。
 		//  環境変数 RECIPRO_STEM_TILE (正の整数) で幅を固定できる (計測用、プロセスの初めに一度だけ読む)。確保は min(幅, entryCount) 列。数値は幅に依らず丸めの範囲で同じ
 		static const int tileEnv = [] { const char* s = std::getenv("RECIPRO_STEM_TILE"); int v = s ? std::atoi(s) : 0; return v > 0 ? v : 0; }();
-		const int tileWidth = tileEnv > 0 ? tileEnv : (dim >= 336 ? 1024 : 64);
+		// const int tileWidth = tileEnv > 0 ? tileEnv : (dim >= 336 ? 1024 : 64); // 261211Cl 変更前
+		// 261211Cl 変更: 境目を 336 → 324。幅 64 は AVX-512 の DLL で本数 325 から上がずっと遅い (1 スレッド 113〜131 → 75〜90 GFLOP/s、323 と 325 の間で段差)。
+		//  幅 1024・256 には段差が無い。製品の経路 (Si [001]、div 132、32 スレッド、InelasticQ の秒): 329 本 幅 64 28.1〜28.5 → 幅 1024 16.9〜17.7、
+		//  305 本 13.3〜13.5 → 12.4〜13.2、297 本 16.4 → 14.7、Au 305 本 6.3 → 7.2 (324 本未満は勝ち負けが混ざるので 64 のまま)。
+		//  AVX2 の DLL には段差が無く、幅はほとんど効かない (329 本 23〜24 s・433 本 39〜42 s)。
+		//  記録 .project-guidance/reports/codex2_261209_reference/results_261209.md (ap)、走査は tools/BetheBench の gemmscan
+		const int tileWidth = tileEnv > 0 ? tileEnv : (dim >= 324 ? 1024 : 64);
 		const int TILE = entryCount < tileWidth ? (entryCount > 0 ? entryCount : 1) : tileWidth;
 		static thread_local std::vector<dcomplex> tcTile, wTile;
 		// if ((int)tcTile.size() < dim * TILE) // 261210Cl 変更前
